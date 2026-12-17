@@ -170,10 +170,18 @@ returned.
   feature does nothing. **Page titles, source names, headers and text are sent
   to the configured endpoint, so it must be a service you run yourself**; the
   worker logs a warning at start when the endpoint host is not loopback or a
-  private-range address. Only documents readable by a plain `user` (untagged
-  documents, or tagged with the `user` role) are sent; documents with a
-  restricted audience are skipped and counted in the summary as
-  `not_asked_restricted_audience`.
+  private-range address. Documents readable by a plain `user` (untagged
+  documents, or tagged with the `user` role) are always sent. Documents with a
+  restricted audience (personal, team) are sent **only when the endpoint is
+  local**, meaning the operator set `TRELLION_DECISION_ENDPOINT_LOCAL=true`
+  (default false; the URL is never guessed from) and the URL is not a public IP
+  address, which refuses the declaration. Otherwise they are skipped and
+  counted in the summary as `not_asked_restricted_audience`. Each decision
+  stores its document's audience (`page_dispositions.audience`, the
+  `metadata.roles` list; null when untagged); a decision is written only while
+  the document's audience still allows the endpoint to see it, and the summary
+  counts only generic-audience decisions unless the endpoint is local. Page text
+  is never logged or stored by this path.
 * **Disposition pass.** A background loop, started with the other backlog
   loops when an endpoint is configured, claims pages that have no decision yet
   (documents not held, and older than five minutes), asks the

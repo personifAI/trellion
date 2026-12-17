@@ -325,7 +325,9 @@ Shadow mode only: these record decisions and page usage and change nothing
 about indexing. See `docs/architecture.md`. Deployment settings; not set by the
 stack. **Page titles, source names, headers and text are sent to
 `TRELLION_DECISION_URL`: it must be a service you run yourself.** Only
-documents readable by a plain `user` are sent.
+documents readable by a plain `user` are sent, unless you declare the endpoint
+local (`TRELLION_DECISION_ENDPOINT_LOCAL`), in which case documents of every
+audience are.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -336,5 +338,6 @@ documents readable by a plain `user` are sent.
 | `TRELLION_DECISION_MAX_CHARS` | `4000` | Page text sent, in characters, bounded to 200 to 50000. |
 | `TRELLION_DECISION_MAX_PAGES_PER_HOUR` | `600` | Upper bound on pages asked per hour (1 to 100000). |
 | `TRELLION_DECISION_INTERVAL_S` | `120` | Idle sleep between passes (5 to 86400). While the endpoint fails, one probe page is sent per backoff period (120 s, doubling, at most an hour). |
+| `TRELLION_DECISION_ENDPOINT_LOCAL` | `false` | Your statement that the endpoint runs on your own hardware and makes no outside calls (`true`, `1`, `yes` or `on`). Only then are restricted-audience documents (personal, team) asked as well; each decision records the document's audience. Refused (documents stay skipped, reason logged) when the URL is a public IP address. A host name is taken at your word. |
 | `TRELLION_DECISION_BATCH` | `32` | Pages per pass (1 to 500). |
 | `TRELLION_DECISION_CONCURRENCY` | `4` | Requests in flight (1 to 16). |

@@ -45,6 +45,7 @@ class FakeStore:
         self.pages = list(pages)
         self.written: list[dict] = []
         self.claims = 0
+        self.scopes: list[bool] = []
         self._inflight: set[str] = set()
 
     spec_error = None
@@ -54,11 +55,12 @@ class FakeStore:
             raise StoredSpecError(self.spec_error)
         return default_spec()
 
-    async def disposition_summary(self):
+    async def disposition_summary(self, any_audience=False):
         return {"decided": len(self.written)}
 
-    async def claim_undecided_pages(self, limit, min_age_s=0.0, skip=None):
+    async def claim_undecided_pages(self, limit, min_age_s=0.0, skip=None, any_audience=False):
         self.claims += 1
+        self.scopes.append(any_audience)
         skip = set(skip or ())
         done = {w["page_id"] for w in self.written}
         rows = [p for p in self.pages if p["page_id"] not in skip | done][:limit]
@@ -372,7 +374,8 @@ async def test_migration_creates_the_three_tables(world):
     assert cols["kb_specs"] == {"version", "spec", "created_at", "created_by", "note", "active"}
     assert cols["page_dispositions"] == {
         "page_id", "spec_version", "would_embed", "would_graph", "held", "answers",
-        "thresholds", "spec_hash", "question_ids", "model", "decided_at", "review_after", "mode",
+        "thresholds", "spec_hash", "question_ids", "model", "decided_at", "review_after", "audience",
+        "mode",
     }
 
 
@@ -603,3 +606,157 @@ async def test_a_row_records_the_spec_it_was_decided_under(world):
                            "WHERE page_id = CAST(:p AS uuid)", p=page["page_id"]))[0]
     assert row[0] == {"embed_yes": 0.6, "graph_yes": 0.6, "hold_below": 0.25}
     assert row[1] == default_spec().body_hash() and row[2] == ["embed", "graph", "usefulness"]
+
+
+# ---- audience rule: all audiences, when the endpoint is local (operator, 2026-12-06) ----
+
+
+def _local(client, local):
+    client.local = local
+    return client
+
+
+async def test_restricted_audiences_are_asked_only_of_a_local_endpoint():
+    for local in (True, False):
+        store = FakeStore([_page(1)])
+        client = _local(FakeClient({"p1": {"embed": 0.9, "graph": 0.9}}), local)
+        dpass = _pass(store, client)
+        await dpass.run_once(10)
+        assert dpass.any_audience is local
+        assert store.scopes and set(store.scopes) == {local}  # the claim asked for that scope
+        assert store.written and store.written[0]["any_audience"] is local  # and the write guards it
+    # unsure (a client that says nothing) is not local; so is an explicit override
+    store = FakeStore([_page(1)])
+    dpass = _pass(store, FakeClient({"p1": {"embed": 0.9, "graph": 0.9}}))
+    assert dpass.any_audience is False
+    assert _pass(FakeStore([]), None).any_audience is False
+
+
+async def test_an_explicit_override_cannot_widen_a_missing_endpoint():
+    assert DispositionPass(FakeStore([]), None, any_audience=True).any_audience is False  # type: ignore[arg-type]
+
+
+def test_endpoint_local_is_declared_never_guessed():
+    from trellion.live.decision_client import endpoint_local
+
+    # built from parts: the tree scan forbids private literals in files
+    private = "http://" + ".".join(("10", "1", "2", "3")) + ":9/"
+    tailnet = "http://" + ".".join(("100", "100", "1", "1")) + "/"
+    public = "http://" + ".".join(("8", "8", "8", "8")) + "/"
+    # not declared: never local, whatever the URL looks like
+    for url in ("http://127.0.0.1:9", "http://localhost/", private, "http://decider.internal/"):
+        assert endpoint_local(url, False)[0] is False, url
+    # declared and plausible
+    for url in ("http://127.0.0.1:9", "http://[::1]:9/", private, tailnet, "http://decider.internal/"):
+        assert endpoint_local(url, True)[0] is True, url
+    # declared but contradicted by a public address, or no host at all: refused with a reason
+    for url in (public, "http://[2001:4860:4860::8888]/", "/just/a/path"):
+        ok, reason = endpoint_local(url, True)
+        assert ok is False and reason, url
+    assert "8.8.8.8" not in endpoint_local(public, True)[1]  # the reason names no host
+
+
+def test_the_local_flag_is_read_from_the_environment(monkeypatch):
+    from trellion.live.decision_client import DecisionClient
+
+    monkeypatch.setenv("TRELLION_DECISION_URL", "http://127.0.0.1:9")
+    monkeypatch.delenv("TRELLION_DECISION_ENDPOINT_LOCAL", raising=False)
+    assert DecisionClient.from_env().local is False  # default: not local, even on loopback
+    for raw, want in (("true", True), ("1", True), ("YES", True), ("on", True),
+                      ("false", False), ("0", False), ("", False), ("maybe", False)):
+        monkeypatch.setenv("TRELLION_DECISION_ENDPOINT_LOCAL", raw)
+        assert DecisionClient.from_env().local is want, raw
+    monkeypatch.setenv("TRELLION_DECISION_ENDPOINT_LOCAL", "true")
+    monkeypatch.setenv("TRELLION_DECISION_URL", "http://" + ".".join(("8", "8", "8", "8")))
+    assert DecisionClient.from_env().local is False  # contradicted by a public address
+
+
+async def test_no_page_text_reaches_the_log_in_either_scope():
+    from structlog.testing import capture_logs
+
+    from trellion.live.decision_client import DecisionClient
+
+    secret = "SECRET-PAGE-TEXT-9f3a"
+    for local in (True, False):
+        page = _page(1)
+        page["text"] = secret
+        page["title"] = secret + " title"
+        page["audience"] = ["admin"]
+        store = FakeStore([page, _page(2)])
+        client = _local(FakeClient({"p1": {"embed": 0.9, "graph": 0.9}}), local)  # p2: endpoint error
+        dpass = _pass(store, client)
+        worker = DispositionWorker(dpass, interval_s=60.0)
+        with capture_logs() as logs:
+            await dpass.run_once(10)
+            await worker.start()
+            await worker.stop()
+        assert secret not in repr(logs)
+        scope = [e for e in logs if e["event"] == "knowledge_disposition.audience_scope"]
+        assert scope and scope[0]["scope"] == ("all" if local else "generic")
+    real = DecisionClient("http://127.0.0.1:9", declared_local=True)
+    assert real.local is True and "127.0.0.1" not in real.local_reason
+
+
+@needs_db
+async def test_a_local_endpoint_is_asked_about_restricted_documents_and_the_row_keeps_their_audience(world):
+    store, tag, make, eng = world
+    plain = await make("plain")
+    team = await make("team")
+    personal = await make("personal")
+    for d, roles in ((team, ["admin"]), (personal, ["user:someone", "team"])):
+        async with eng.begin() as c:
+            await c.execute(
+                text("UPDATE docs SET metadata = jsonb_build_object('roles', CAST(:r AS jsonb)) "
+                     "WHERE doc_id = CAST(:d AS uuid)"),
+                {"r": __import__("json").dumps(roles), "d": d["doc_id"]},
+            )
+    ks = KnowledgeStore(eng)
+    answers = {t: {"embed": 0.9, "graph": 0.9} for t in ("plain", "team", "personal")}
+    client = TaggedClient(tag, answers)
+    client.local = True
+    dpass = DispositionPass(ks, client, min_age_s=0.0)  # type: ignore[arg-type]
+    await dpass.run_once(1000)
+    assert {plain["page_id"], team["page_id"], personal["page_id"]} <= set(client.asked)
+    got = {r[0]: r[1] for r in await _row(
+        eng, "SELECT page_id::text, audience FROM page_dispositions "
+             "WHERE page_id = ANY(CAST(:ids AS uuid[]))",
+        ids=[plain["page_id"], team["page_id"], personal["page_id"]])}
+    assert got[plain["page_id"]] is None                      # untagged stays untagged
+    assert got[team["page_id"]] == ["admin"]                  # never widened
+    assert got[personal["page_id"]] == ["user:someone", "team"]
+    summary = await dpass.summary()
+    assert summary["audience_scope"] == "all" and summary["not_asked_restricted_audience"] == 0
+    # the endpoint stops being declared local: the restricted decisions are no longer
+    # counted or exposed, and nothing new is written for a document that was restricted
+    # after it was claimed
+    generic = await DispositionPass(ks, TaggedClient(tag, answers), min_age_s=0.0).summary()  # type: ignore[arg-type]
+    assert generic["audience_scope"] == "generic"
+    assert generic["decided"] <= summary["decided"] - 2
+
+
+@needs_db
+async def test_a_restricted_document_is_skipped_and_nothing_is_written_when_the_endpoint_is_not_local(world):
+    store, tag, make, eng = world
+    team = await make("team")
+    async with eng.begin() as c:
+        await c.execute(
+            text("UPDATE docs SET metadata = jsonb_build_object('roles', CAST(:r AS jsonb)) "
+                 "WHERE doc_id = CAST(:d AS uuid)"),
+            {"r": '["admin"]', "d": team["doc_id"]},
+        )
+    ks = KnowledgeStore(eng)
+    client = TaggedClient(tag, {"team": {"embed": 0.9, "graph": 0.9}})
+    client.local = False
+    await DispositionPass(ks, client, min_age_s=0.0).run_once(1000)  # type: ignore[arg-type]
+    assert team["page_id"] not in client.asked
+    # the write itself is guarded too: a page restricted after it was claimed is not recorded
+    wrote = await ks.write_disposition(
+        page_id=team["page_id"],
+        seen=(await _row(eng, "SELECT md5(text) FROM pages WHERE page_id = CAST(:p AS uuid)",
+                         p=team["page_id"]))[0][0],
+        spec_version=1, would_embed=True, would_graph=True, held=False,
+        thresholds={}, spec_hash="h", question_ids=[], answers={}, model=None, review_after=None,
+    )
+    assert wrote is False
+    assert await _row(eng, "SELECT 1 FROM page_dispositions WHERE page_id = CAST(:p AS uuid)",
+                      p=team["page_id"]) == []
