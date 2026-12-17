@@ -12,8 +12,13 @@ state; it only reads them and writes ``page_dispositions``.
 Boundaries:
 
 * No endpoint (``TRELLION_DECISION_URL`` unset): inert.
-* Only documents readable by a plain ``user`` are sent to the endpoint;
-  restricted-audience documents are skipped and counted in the summary.
+* Documents readable by a plain ``user`` are always sent. Restricted-audience
+  documents (personal ``user:*``, team, ...) are sent ONLY when the endpoint is
+  local: the operator declared ``TRELLION_DECISION_ENDPOINT_LOCAL`` and the URL
+  does not contradict it (operator decision, 2026-12-06: all audiences, when
+  local). Otherwise they are skipped and counted in the summary. Each recorded
+  decision carries its document's audience and is counted only within the
+  scope the endpoint allows. Page text is never logged or kept by this path.
 * An invalid ACTIVE stored spec stops the pass (the built-in default is NOT
   substituted) and is reported.
 * Load is bounded: at most ``TRELLION_DECISION_MAX_PAGES_PER_HOUR`` pages are
@@ -90,9 +95,15 @@ class DispositionPass:
         max_pages_per_hour: int = DEFAULT_MAX_PAGES_PER_HOUR,
         backoff_base_s: float = 120.0,
         clock: Callable[[], float] = time.monotonic,
+        any_audience: Optional[bool] = None,
     ) -> None:
         self._store = store
         self._client = client
+        # Restricted-audience documents are asked only of a local endpoint.
+        # Unsure (no client, no flag) is not local.
+        self._any_audience = (
+            bool(getattr(client, "local", False)) if any_audience is None else bool(any_audience)
+        ) and client is not None
         self._min_age_s = min_age_s
         self._concurrency = max(1, concurrency)
         self._max_per_hour = max(1, int(max_pages_per_hour))
@@ -113,6 +124,24 @@ class DispositionPass:
             max_pages_per_hour=int(_env_number(
                 "TRELLION_DECISION_MAX_PAGES_PER_HOUR", DEFAULT_MAX_PAGES_PER_HOUR, 1, 100000)),
         )
+
+    @property
+    def any_audience(self) -> bool:
+        """True when documents of every audience are asked (a local endpoint)."""
+        return self._any_audience
+
+    @property
+    def audience_scope(self) -> str:
+        return self._scope()
+
+    @property
+    def audience_reason(self) -> str:
+        if self._client is None:
+            return "no endpoint"
+        reason = getattr(self._client, "local_reason", None)
+        if self._any_audience:
+            return reason or "local"
+        return reason or "not declared local"
 
     @property
     def endpoint_url(self) -> Optional[str]:
@@ -171,7 +200,8 @@ class DispositionPass:
         tripped = False
         while remaining > 0 and not tripped:
             batch = await self._store.claim_undecided_pages(
-                min(_BATCH_SIZE, remaining), self._min_age_s, skip=failed_ids
+                min(_BATCH_SIZE, remaining), self._min_age_s, skip=failed_ids,
+                any_audience=self._any_audience,
             )
             try:
                 rows = batch.rows
@@ -222,8 +252,11 @@ class DispositionPass:
             self._next_probe_at = 0.0
         if remaining <= 0 and report.capped:
             report.message = report.message or "hourly page cap reached"
-        log.info("knowledge_disposition.pass", **report.to_dict())
+        log.info("knowledge_disposition.pass", audience_scope=self._scope(), **report.to_dict())
         return report
+
+    def _scope(self) -> str:
+        return "all" if self._any_audience else "generic"
 
     async def _decide_one(self, spec: KnowledgeSpec, row: dict) -> str:
         try:
@@ -251,6 +284,7 @@ class DispositionPass:
                 answers=answers,
                 model=self._client.model,  # type: ignore[union-attr]
                 review_after=disposition.review_after,
+                any_audience=self._any_audience,
             )
         except (ValueError, TypeError) as exc:  # answers not storable as JSON
             log.debug("knowledge_disposition.unstorable", page_id=row["page_id"], error=type(exc).__name__)
@@ -258,7 +292,7 @@ class DispositionPass:
         return "decided" if written else "stale"
 
     async def summary(self) -> dict[str, Any]:
-        out = await self._store.disposition_summary()
+        out = await self._store.disposition_summary(any_audience=self._any_audience)
         try:
             out["active_spec_version"] = (await self._store.load_active_spec()).version
             out["active_spec_error"] = None
@@ -306,6 +340,13 @@ class DispositionWorker:
     async def start(self) -> bool:
         if self._task is not None and not self._task.done():
             return False
+        # Which audiences are asked, and why. Counts and a reason only: no host,
+        # no page text.
+        log.info(
+            "knowledge_disposition.audience_scope",
+            scope=self._pass.audience_scope,
+            reason=self._pass.audience_reason,
+        )
         host = non_private_host(self._pass.endpoint_url or "")
         if host:
             log.warning(

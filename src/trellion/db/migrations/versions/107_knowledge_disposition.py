@@ -14,7 +14,9 @@ Three new tables; no existing table changes.
   (embed it, extract entities from it, or hold it back), with the raw answers
   as the audit record, plus the thresholds in force, a hash of the spec body
   used and the question ids, so a row explains itself even after the built-in
-  default changes. ``mode`` is ``'shadow'``: nothing reads these rows to
+  default changes. ``audience`` is the document's ``metadata.roles`` when the
+  decision was written (NULL: untagged), so a decision is never read under a
+  wider audience than its document has. ``mode`` is ``'shadow'``: nothing reads these rows to
   change what is embedded or extracted.
 
 Idempotent (IF NOT EXISTS); additive, so an old reader and an old writer keep
@@ -71,6 +73,7 @@ def upgrade() -> None:
         "model text, "
         "decided_at timestamp with time zone NOT NULL DEFAULT now(), "
         "review_after timestamp with time zone, "
+        "audience jsonb, "
         "mode text NOT NULL DEFAULT 'shadow')"
     )
     op.execute(

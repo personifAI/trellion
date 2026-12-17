@@ -15,6 +15,11 @@ the feature is inert (:meth:`DecisionClient.from_env` returns None).
 ``TRELLION_DECISION_TIMEOUT_S``    Per-request timeout, 1-120 (default 20).
 ``TRELLION_DECISION_MAX_CHARS``    Page text sent, truncated to this many
                                    characters, 200-50000 (default 4000).
+``TRELLION_DECISION_ENDPOINT_LOCAL``  The operator's statement that the endpoint
+                                   runs on their own hardware and makes no
+                                   outside calls (``true``/``1``/``yes``/``on``;
+                                   default false). Only then are documents with
+                                   a restricted audience sent too.
 =================================  =========================================
 
 The page's title, source name, headers and text are sent to the configured
@@ -44,6 +49,7 @@ MODEL_ENV = "TRELLION_DECISION_MODEL"
 KEY_ENV = "TRELLION_DECISION_API_KEY"
 TIMEOUT_ENV = "TRELLION_DECISION_TIMEOUT_S"
 MAX_CHARS_ENV = "TRELLION_DECISION_MAX_CHARS"
+LOCAL_ENV = "TRELLION_DECISION_ENDPOINT_LOCAL"
 
 DEFAULT_PATH = "/v1/systemone"
 DEFAULT_TIMEOUT_S = 20.0
@@ -84,6 +90,39 @@ def non_private_host(url: str) -> Optional[str]:
     except ValueError:
         return host
     return None if (ip.is_loopback or ip.is_private or ip.is_link_local) else host
+
+
+def _truthy(raw: Optional[str]) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def endpoint_local(url: str, declared: bool) -> tuple[bool, str]:
+    """Whether the endpoint may receive documents of every audience, and why.
+
+    Conservative: there is no guessing from the URL. The operator must declare
+    the endpoint local (``TRELLION_DECISION_ENDPOINT_LOCAL``); a declaration is
+    still refused when the URL is an IP literal that is neither loopback, a
+    private range, link-local nor a tailnet (CGNAT) address, because that
+    contradicts it. A host name cannot be judged, so for a name (a service name
+    on a private mesh) the declaration stands. The reason carries no host.
+    """
+    if not declared:
+        return False, "not declared local"
+    host = urlsplit(url).hostname or ""
+    if not host:
+        return False, "declared local but the URL has no host"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True, "declared local (host name)"
+    if ip.is_loopback or ip.is_private or ip.is_link_local or _is_tailnet(ip):
+        return True, "declared local (private address)"
+    return False, "declared local but the address is public"
+
+
+def _is_tailnet(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """The carrier-grade-NAT range tailnets use (first ten bits 0b0110010001)."""
+    return ip.version == 4 and (int(ip) >> 22) == 0x191
 
 
 def _kind(source_uri: Optional[str]) -> str:
@@ -128,8 +167,13 @@ class DecisionClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_chars: int = DEFAULT_MAX_CHARS,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        declared_local: bool = False,
     ) -> None:
         self.url = endpoint_url(url)
+        #: True only when the operator declared the endpoint local and the URL
+        #: does not contradict it. Decides whether restricted-audience
+        #: documents are sent. ``local_reason`` says why, without a host.
+        self.local, self.local_reason = endpoint_local(self.url, declared_local)
         self.model = model or None
         self._api_key = api_key or None
         self.timeout_s = timeout_s
@@ -149,6 +193,7 @@ class DecisionClient:
             api_key=(os.environ.get(KEY_ENV) or "").strip() or None,
             timeout_s=_env_number(TIMEOUT_ENV, DEFAULT_TIMEOUT_S, 1.0, 120.0),
             max_chars=int(_env_number(MAX_CHARS_ENV, DEFAULT_MAX_CHARS, 200, 50000)),
+            declared_local=_truthy(os.environ.get(LOCAL_ENV)),
         )
 
     def build_request(self, spec: KnowledgeSpec, page: Mapping[str, Any]) -> dict[str, Any]:
