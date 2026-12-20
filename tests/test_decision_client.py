@@ -15,8 +15,10 @@ import pytest
 from trellion.live.decision_client import (
     DecisionClient,
     DecisionError,
+    DecisionUnavailable,
     build_state,
     endpoint_url,
+    retry_after_seconds,
 )
 from trellion.live.knowledge_spec import default_spec
 
@@ -91,7 +93,7 @@ class _Stub:
     """Serves scripted responses; records what it received."""
 
     def __init__(self, script):
-        self.script = list(script)  # (status, body_bytes_or_obj, delay_s)
+        self.script = list(script)  # (status, body_bytes_or_obj, delay_s[, extra_headers])
         self.seen: list[dict] = []
         stub = self
 
@@ -100,7 +102,8 @@ class _Stub:
                 raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 stub.seen.append({"path": self.path, "auth": self.headers.get("Authorization"),
                                   "body": json.loads(raw)})
-                status, body, delay = stub.script.pop(0) if stub.script else (200, {"answers": {}}, 0)
+                status, body, delay, *more = stub.script.pop(0) if stub.script else (200, {"answers": {}}, 0)
+                extra = more[0] if more else {}
                 if delay:
                     time.sleep(delay)
                 data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -108,6 +111,8 @@ class _Stub:
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
+                    for k, v in extra.items():
+                        self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(data)
                 except OSError:
@@ -232,3 +237,106 @@ async def test_the_api_key_never_reaches_the_error_or_the_log(stub, capsys):
         await client.aclose()
     out = capsys.readouterr()
     assert "sekret-value" not in str(exc.value) + out.out + out.err
+
+
+# ---- the key from a file ----------------------------------------------------
+
+
+def _clear_env(monkeypatch):
+    for k in ("TRELLION_DECISION_URL", "TRELLION_DECISION_MODEL", "TRELLION_DECISION_API_KEY",
+              "TRELLION_DECISION_API_KEY_FILE"):
+        monkeypatch.delenv(k, raising=False)
+
+
+async def test_the_key_file_is_read_and_wins_over_the_variable(monkeypatch, tmp_path, stub):
+    _clear_env(monkeypatch)
+    key = tmp_path / "key"
+    key.write_text("from-the-file\n")
+    s = stub([(200, GOOD, 0)])
+    monkeypatch.setenv("TRELLION_DECISION_URL", s.url)
+    monkeypatch.setenv("TRELLION_DECISION_API_KEY", "from-the-variable")
+    monkeypatch.setenv("TRELLION_DECISION_API_KEY_FILE", str(key))
+    client = DecisionClient.from_env()
+    try:
+        await client.ask(SPEC, PAGE)
+    finally:
+        await client.aclose()
+    assert s.seen[0]["auth"] == "Bearer from-the-file"
+
+
+@pytest.mark.parametrize("make", ["missing", "empty", "directory"])
+def test_an_unusable_key_file_leaves_the_feature_off(monkeypatch, tmp_path, capsys, make):
+    _clear_env(monkeypatch)
+    path = tmp_path / "key"
+    if make == "empty":
+        path.write_text("  \n")
+    elif make == "directory":
+        path.mkdir()
+    monkeypatch.setenv("TRELLION_DECISION_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("TRELLION_DECISION_API_KEY", "sekret-value")
+    monkeypatch.setenv("TRELLION_DECISION_API_KEY_FILE", str(path))
+    assert DecisionClient.from_env() is None  # off, not unauthenticated
+    out = capsys.readouterr()
+    assert "sekret-value" not in out.out + out.err
+
+
+# ---- "ask again later" (Retry-After) ----------------------------------------
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("30", 30.0), ("0", 1.0), ("999999", 3600.0), (" 7 ", 7.0),
+    (None, None), ("", None), ("-5", None), ("1.5", None),
+    ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+])
+def test_retry_after_reads_delta_seconds_only_and_is_bounded(raw, want):
+    assert retry_after_seconds(raw) == want
+
+
+@pytest.mark.parametrize("status", [503, 429])
+async def test_a_wait_request_is_not_retried_at_once(stub, status):
+    s = stub([(status, {"error": "loading", "retry_after": 30}, 0, {"Retry-After": "30"}), (200, GOOD, 0)])
+    client = DecisionClient(s.url)
+    try:
+        with pytest.raises(DecisionUnavailable) as exc:
+            await client.ask(SPEC, PAGE)
+    finally:
+        await client.aclose()
+    assert len(s.seen) == 1  # asked once: the endpoint said when to come back
+    assert exc.value.retry_after_s == 30.0 and exc.value.reason == "loading"
+    assert isinstance(exc.value, DecisionError)  # older callers still see an error
+
+
+async def test_the_reason_is_kept_only_when_it_is_a_status_word(stub):
+    s = stub([(503, {"error": "Some page text, not a word"}, 0, {"Retry-After": "5"})])
+    client = DecisionClient(s.url)
+    try:
+        with pytest.raises(DecisionUnavailable) as exc:
+            await client.ask(SPEC, PAGE)
+    finally:
+        await client.aclose()
+    assert exc.value.reason == "" and "page text" not in str(exc.value)
+
+
+async def test_a_503_without_a_usable_retry_after_is_an_ordinary_error(stub):
+    s = stub([
+        (503, {}, 0, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+        (503, {}, 0),
+    ])
+    client = DecisionClient(s.url)
+    try:
+        with pytest.raises(DecisionError) as exc:
+            await client.ask(SPEC, PAGE)
+    finally:
+        await client.aclose()
+    assert not isinstance(exc.value, DecisionUnavailable)
+    assert len(s.seen) == 2  # the ordinary single retry
+
+
+async def test_retry_after_on_another_status_is_not_a_wait(stub):
+    s = stub([(500, {}, 0, {"Retry-After": "30"}), (200, GOOD, 0)])
+    client = DecisionClient(s.url)
+    try:
+        assert await client.ask(SPEC, PAGE) == GOOD["answers"]
+    finally:
+        await client.aclose()
+    assert len(s.seen) == 2

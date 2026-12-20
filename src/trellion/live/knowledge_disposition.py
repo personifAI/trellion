@@ -24,6 +24,12 @@ Boundaries:
 * Load is bounded: at most ``TRELLION_DECISION_MAX_PAGES_PER_HOUR`` pages are
   asked per hour (default 600), and while the endpoint is failing the pass
   sends one probe page per backoff period, the period doubling up to an hour.
+* An endpoint that asks to be asked later (a 429 or 503 with ``Retry-After``:
+  a load-on-demand service loading its model, or yielding its GPU to another
+  tenant) is waited for, not counted as failing: the pass stops sending, the
+  page is not put aside, the failure backoff does not grow, and the next pass
+  comes after the wait (bounded by the pass interval). One probe page is sent
+  per wait until it answers.
 
 Deployment settings (each documented in docs/configuration.md):
 ``TRELLION_DECISION_INTERVAL_S``, ``TRELLION_DECISION_BATCH``,
@@ -43,6 +49,7 @@ import structlog
 from trellion.live.decision_client import (
     DecisionClient,
     DecisionError,
+    DecisionUnavailable,
     _env_number,
     non_private_host,
 )
@@ -77,6 +84,9 @@ class PassReport:
     failed: int = 0  # the endpoint gave no answer
     stale: int = 0  # the page changed (or was decided elsewhere) before the write
     skipped: int = 0  # claimed, then not asked because the endpoint tripped
+    deferred: int = 0  # the endpoint asked to be asked later (Retry-After)
+    retry_after_s: Optional[float] = None  # seconds until the wait the endpoint asked for ends
+    wait_reason: str = ""  # the endpoint's own status word for that wait, if any
     spec_invalid: bool = False
     capped: bool = False  # the hourly cap stopped (or prevented) the pass
     backing_off: bool = False
@@ -114,6 +124,7 @@ class DispositionPass:
         self._fail_streak = 0
         self._next_probe_at = 0.0
         self._spec_error: Optional[str] = None
+        self._waiting = False  # the last pass ended on an endpoint's "ask later"
 
     @classmethod
     def from_env(cls, engine: Any) -> "DispositionPass":
@@ -181,12 +192,17 @@ class DispositionPass:
             report.message = "active spec is invalid; pass skipped"
             log.warning("knowledge_disposition.spec_invalid", error=self._spec_error)
             return report
-        if self._clock() < self._next_probe_at:
+        now = self._clock()
+        if now < self._next_probe_at:
             report.backing_off = True
-            report.message = "decision endpoint failing; backing off"
+            if not self._fail_streak:  # only an endpoint's "ask later" sets a wait without a failure
+                report.message = "decision endpoint asked to wait"
+                report.retry_after_s = max(1.0, self._next_probe_at - now)
+            else:
+                report.message = "decision endpoint failing; backing off"
             return report
         remaining = max(0, int(limit))
-        if self._fail_streak:
+        if self._fail_streak or self._waiting:
             remaining = min(remaining, 1)  # one probe page until it answers again
         budget = self._hour_budget()
         if budget < remaining:
@@ -217,8 +233,10 @@ class DispositionPass:
                         if tripped:
                             return "skipped"
                         self._asked.append(self._clock())
-                        outcome = await self._decide_one(spec, row)
-                        if outcome != "failed":
+                        outcome = await self._decide_one(spec, row, report)
+                        if outcome == "deferred":
+                            tripped = True  # the endpoint asked to wait: stop sending
+                        elif outcome != "failed":
                             ok += 1
                         elif ok == 0:
                             tripped = True  # nothing has answered yet: stop sending
@@ -230,6 +248,11 @@ class DispositionPass:
             for row, outcome in zip(rows, outcomes):
                 if outcome == "skipped":
                     report.skipped += 1
+                    continue
+                if outcome == "deferred":
+                    # Not the page's doing: it is neither put aside nor counted
+                    # as an endpoint failure.
+                    report.deferred += 1
                     continue
                 if outcome == "decided":
                     report.decided += 1
@@ -250,6 +273,13 @@ class DispositionPass:
         elif ok:
             self._fail_streak = 0
             self._next_probe_at = 0.0
+        if report.deferred and report.retry_after_s is not None:
+            # The endpoint's own "ask later": wait that long (never shorter
+            # than a failure backoff already running), and keep to one probe
+            # page until it answers. The failure streak is left as it is.
+            self._next_probe_at = max(self._next_probe_at, self._clock() + report.retry_after_s)
+            report.message = report.message or "decision endpoint asked to wait"
+        self._waiting = bool(report.deferred) and ok == 0
         if remaining <= 0 and report.capped:
             report.message = report.message or "hourly page cap reached"
         log.info("knowledge_disposition.pass", audience_scope=self._scope(), **report.to_dict())
@@ -258,9 +288,14 @@ class DispositionPass:
     def _scope(self) -> str:
         return "all" if self._any_audience else "generic"
 
-    async def _decide_one(self, spec: KnowledgeSpec, row: dict) -> str:
+    async def _decide_one(self, spec: KnowledgeSpec, row: dict, report: Optional[PassReport] = None) -> str:
         try:
             answers = await self._client.ask(spec, row)  # type: ignore[union-attr]
+        except DecisionUnavailable as exc:
+            if report is not None and (report.retry_after_s is None or exc.retry_after_s > report.retry_after_s):
+                report.retry_after_s = exc.retry_after_s
+                report.wait_reason = exc.reason
+            return "deferred"
         except DecisionError as exc:
             log.debug("knowledge_disposition.ask_failed", page_id=row["page_id"], error=str(exc))
             return "failed"
@@ -372,13 +407,18 @@ class DispositionWorker:
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
+            sleep_s = self._interval_s
             try:
                 report = await self._pass.run_once(self._batch)
-                busy = report.decided > 0
+                if report.decided > 0:
+                    sleep_s = 1.0
+                elif report.retry_after_s is not None:
+                    # Back when the endpoint said, if that is sooner than the
+                    # interval (a model that loads in 30 s is asked again then).
+                    sleep_s = min(self._interval_s, max(1.0, report.retry_after_s))
             except Exception as exc:
                 log.warning("knowledge_disposition.pass_failed", error=type(exc).__name__)
-                busy = False
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=1.0 if busy else self._interval_s)
+                await asyncio.wait_for(self._stop.wait(), timeout=sleep_s)
             except asyncio.TimeoutError:
                 pass
