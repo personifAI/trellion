@@ -43,6 +43,8 @@ from collections.abc import Mapping
 #: bus principal), through noomesh's own reader and manifest.
 FILE_BACKED_SECRETS: tuple[str, ...] = (
     "NOO_GATEWAY_KEY",
+    # The decision endpoint's bearer key (live/decision_client.py).
+    "TRELLION_DECISION_API_KEY",
 )
 
 PREFIX = "NOO_SECRET_"

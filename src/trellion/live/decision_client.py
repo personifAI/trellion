@@ -12,10 +12,11 @@ the feature is inert (:meth:`DecisionClient.from_env` returns None).
 ``TRELLION_DECISION_MODEL``        Model name sent in the request (omitted
                                    when unset).
 ``TRELLION_DECISION_API_KEY``      Optional bearer token. Never logged.
-``TRELLION_DECISION_API_KEY_FILE`` A file holding the bearer token (it wins
-                                   over ``TRELLION_DECISION_API_KEY``). An
-                                   unreadable or empty file leaves the feature
-                                   off, with a warning.
+``TRELLION_DECISION_API_KEY_FILE`` A file holding the bearer token, read
+                                   through :mod:`trellion.live.secret_env`
+                                   (``NAME_FILE`` > ``NOO_SECRET_NAME`` >
+                                   ``NAME``). An unreadable or empty file
+                                   leaves the feature off, with a warning.
 ``TRELLION_DECISION_TIMEOUT_S``    Per-request timeout, 1-120 (default 20).
 ``TRELLION_DECISION_MAX_CHARS``    Page text sent, truncated to this many
                                    characters, 200-50000 (default 4000).
@@ -49,6 +50,7 @@ import httpx
 import structlog
 
 from trellion.live import systemone
+from trellion.live.secret_env import FILE_SUFFIX, SecretFileError, secret
 from trellion.live.knowledge_spec import KnowledgeSpec
 
 log = structlog.get_logger(__name__)
@@ -56,7 +58,7 @@ log = structlog.get_logger(__name__)
 URL_ENV = "TRELLION_DECISION_URL"
 MODEL_ENV = "TRELLION_DECISION_MODEL"
 KEY_ENV = "TRELLION_DECISION_API_KEY"
-KEY_FILE_ENV = "TRELLION_DECISION_API_KEY_FILE"
+KEY_FILE_ENV = KEY_ENV + FILE_SUFFIX
 TIMEOUT_ENV = "TRELLION_DECISION_TIMEOUT_S"
 MAX_CHARS_ENV = "TRELLION_DECISION_MAX_CHARS"
 LOCAL_ENV = "TRELLION_DECISION_ENDPOINT_LOCAL"
@@ -239,22 +241,16 @@ class DecisionClient:
         url = (os.environ.get(URL_ENV) or "").strip()
         if not url:
             return None
-        api_key = (os.environ.get(KEY_ENV) or "").strip() or None
-        key_file = (os.environ.get(KEY_FILE_ENV) or "").strip()
-        if key_file:
-            try:
-                with open(key_file, encoding="utf-8") as fh:
-                    api_key = fh.read().strip() or None
-            except (OSError, UnicodeDecodeError) as exc:
-                api_key = None
-                problem = type(exc).__name__
-            else:
-                problem = "" if api_key else "empty"
-            if problem:
-                # Off rather than unauthenticated: a request without the key
-                # would only be refused. The file's contents are never logged.
-                log.warning("decision_client.key_file_unusable", env=KEY_FILE_ENV, problem=problem)
-                return None
+        # The stack delivers the key as a file (TRELLION_DECISION_API_KEY_FILE);
+        # the shared reader gives NAME_FILE > NOO_SECRET_NAME > NAME.
+        try:
+            api_key = (secret(KEY_ENV) or "").strip() or None
+        except (SecretFileError, UnicodeDecodeError) as exc:
+            # Off rather than unauthenticated: a request without the key
+            # would only be refused. The file's contents are never logged.
+            problem = exc.reason if isinstance(exc, SecretFileError) else type(exc).__name__
+            log.warning("decision_client.key_file_unusable", env=KEY_FILE_ENV, problem=problem)
+            return None
         return cls(
             url,
             model=(os.environ.get(MODEL_ENV) or "").strip() or None,

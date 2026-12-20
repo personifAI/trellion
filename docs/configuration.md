@@ -334,7 +334,7 @@ audience are.
 | `TRELLION_DECISION_URL` | unset | Decision endpoint (SystemOne wire format). Unset: the disposition pass does not run. A bare host URL gets `/v1/systemone` appended. A warning is logged at start (host only) when it is not loopback or a private-range address. |
 | `TRELLION_DECISION_MODEL` | unset | Model name sent in the request; omitted when unset. |
 | `TRELLION_DECISION_API_KEY` | unset | Optional bearer token. Never logged. |
-| `TRELLION_DECISION_API_KEY_FILE` | unset | A file holding the bearer token; it wins over `TRELLION_DECISION_API_KEY`. A missing, unreadable or empty file leaves the disposition pass off and logs `decision_client.key_file_unusable` (never the contents). |
+| `TRELLION_DECISION_API_KEY_FILE` | unset | A file holding the bearer token (the noomesh stack delivers it as `/run/secrets/trellion_decision_api_key`). Read through the shared secret reader, so it wins over `TRELLION_DECISION_API_KEY`. A missing, unreadable or empty file leaves the disposition pass off and logs `decision_client.key_file_unusable` (never the contents). |
 | `TRELLION_DECISION_TIMEOUT_S` | `20` | Per-request timeout, bounded to 1 to 120. One retry on a timeout, connection error, 429 or 5xx. A 429 or 503 with `Retry-After` in seconds is not retried: it is the endpoint asking to be asked later (see below). |
 | `TRELLION_DECISION_MAX_CHARS` | `4000` | Page text sent, in characters, bounded to 200 to 50000. |
 | `TRELLION_DECISION_MAX_PAGES_PER_HOUR` | `600` | Upper bound on pages asked per hour (1 to 100000). |

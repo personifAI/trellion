@@ -52,9 +52,11 @@ def _file(tmp_path: Path, content: str, name: str = "s") -> str:
 # ── the helper ────────────────────────────────────────────────────────────
 
 
-def test_manifest_names_the_one_gateway_credential() -> None:
-    """The shared secrets left with the HMAC fallback (noomesh followup 1264)."""
-    assert set(NAMES) == {"NOO_GATEWAY_KEY"}
+def test_manifest_names_the_gateway_credential_and_the_decision_key() -> None:
+    """The shared secrets left with the HMAC fallback (noomesh followup 1264);
+    the decision endpoint's key is read through this helper too. The noomesh
+    stack pins this list (tests/test_file_reader_parity.py ADDON_MANIFESTS)."""
+    assert set(NAMES) == {"NOO_GATEWAY_KEY", "TRELLION_DECISION_API_KEY"}
 
 
 def test_precedence_file_beats_prefixed_beats_plain(monkeypatch, tmp_path) -> None:
