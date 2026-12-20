@@ -193,7 +193,10 @@ returned.
   fall back to the default: it skips, logs a warning each interval and reports
   `active_spec_error` in the summary. Load is bounded: a pages-per-hour cap, and
   while the endpoint is failing a single probe page per backoff period (which
-  doubles, up to an hour) until it answers again. A page with a missing or
+  doubles, up to an hour) until it answers again. An endpoint that answers 429 or 503
+  with `Retry-After` (a load-on-demand model loading, or yielding a shared
+  GPU) is waited for instead: one probe page per wait, the page kept in line,
+  the failure backoff unchanged. A page with a missing or
   malformed answer gets no record and is retried later. The pass only reads `pages`, embeddings and extraction state.
   `DispositionPass.summary()` reports the counts by would-be state, the embed
   and extraction calls enforcing would have saved, and how many pages it would
