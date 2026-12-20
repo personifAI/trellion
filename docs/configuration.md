@@ -334,10 +334,22 @@ audience are.
 | `TRELLION_DECISION_URL` | unset | Decision endpoint (SystemOne wire format). Unset: the disposition pass does not run. A bare host URL gets `/v1/systemone` appended. A warning is logged at start (host only) when it is not loopback or a private-range address. |
 | `TRELLION_DECISION_MODEL` | unset | Model name sent in the request; omitted when unset. |
 | `TRELLION_DECISION_API_KEY` | unset | Optional bearer token. Never logged. |
-| `TRELLION_DECISION_TIMEOUT_S` | `20` | Per-request timeout, bounded to 1 to 120. One retry on a timeout, connection error, 429 or 5xx. |
+| `TRELLION_DECISION_API_KEY_FILE` | unset | A file holding the bearer token (the noomesh stack delivers it as `/run/secrets/trellion_decision_api_key`). Read through the shared secret reader, so it wins over `TRELLION_DECISION_API_KEY`. A missing, unreadable or empty file leaves the disposition pass off and logs `decision_client.key_file_unusable` (never the contents). |
+| `TRELLION_DECISION_TIMEOUT_S` | `20` | Per-request timeout, bounded to 1 to 120. One retry on a timeout, connection error, 429 or 5xx. A 429 or 503 with `Retry-After` in seconds is not retried: it is the endpoint asking to be asked later (see below). |
 | `TRELLION_DECISION_MAX_CHARS` | `4000` | Page text sent, in characters, bounded to 200 to 50000. |
 | `TRELLION_DECISION_MAX_PAGES_PER_HOUR` | `600` | Upper bound on pages asked per hour (1 to 100000). |
 | `TRELLION_DECISION_INTERVAL_S` | `120` | Idle sleep between passes (5 to 86400). While the endpoint fails, one probe page is sent per backoff period (120 s, doubling, at most an hour). |
 | `TRELLION_DECISION_ENDPOINT_LOCAL` | `false` | Your statement that the endpoint runs on your own hardware and makes no outside calls (`true`, `1`, `yes` or `on`). Only then are restricted-audience documents (personal, team) asked as well; each decision records the document's audience. Refused (documents stay skipped, reason logged) when the URL is a public IP address. A host name is taken at your word. |
 | `TRELLION_DECISION_BATCH` | `32` | Pages per pass (1 to 500). |
 | `TRELLION_DECISION_CONCURRENCY` | `4` | Requests in flight (1 to 16). |
+
+An endpoint may ask to be asked later: a 429 or 503 response with a
+`Retry-After` header in whole seconds (bounded to 1 to 3600), for example a
+service that loads its model on the first request, or that steps off a shared
+GPU while another workload holds it. The pass then stops sending, waits that
+long (or the pass interval, if shorter), and sends one probe page per wait
+until an answer comes back. A wait is not a failure: the page is not put
+aside, and the doubling failure backoff does not grow. Each pass's log line
+(`knowledge_disposition.pass`) carries `deferred`, `retry_after_s` and
+`wait_reason` (the endpoint's own status word, such as `loading` or `held`,
+kept only when it is a short lowercase word).
