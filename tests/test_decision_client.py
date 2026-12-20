@@ -244,11 +244,12 @@ async def test_the_api_key_never_reaches_the_error_or_the_log(stub, capsys):
 
 def _clear_env(monkeypatch):
     for k in ("TRELLION_DECISION_URL", "TRELLION_DECISION_MODEL", "TRELLION_DECISION_API_KEY",
-              "TRELLION_DECISION_API_KEY_FILE"):
+              "TRELLION_DECISION_API_KEY_FILE", "NOO_SECRET_TRELLION_DECISION_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
 
 async def test_the_key_file_is_read_and_wins_over_the_variable(monkeypatch, tmp_path, stub):
+    """The stack's form: ``/run/secrets/<name>`` through the shared reader."""
     _clear_env(monkeypatch)
     key = tmp_path / "key"
     key.write_text("from-the-file\n")
@@ -269,7 +270,7 @@ def test_an_unusable_key_file_leaves_the_feature_off(monkeypatch, tmp_path, caps
     _clear_env(monkeypatch)
     path = tmp_path / "key"
     if make == "empty":
-        path.write_text("  \n")
+        path.write_text("")
     elif make == "directory":
         path.mkdir()
     monkeypatch.setenv("TRELLION_DECISION_URL", "http://127.0.0.1:9")
