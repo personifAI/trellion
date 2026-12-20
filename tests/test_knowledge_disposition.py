@@ -23,11 +23,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from trellion.live import knowledge_store
-from trellion.live.decision_client import DecisionError
+from trellion.live.decision_client import DecisionError, DecisionUnavailable
 from trellion.live.knowledge_disposition import (
     NO_ENDPOINT,
     DispositionPass,
     DispositionWorker,
+    PassReport,
 )
 from trellion.live.knowledge_spec import default_spec
 from trellion.live.knowledge_store import KnowledgeStore, PageBatch, StoredSpecError
@@ -252,6 +253,99 @@ async def test_backoff_probes_one_page_and_doubles():
     done = await dpass.run_once(32)
     assert done.decided > 1
     assert (await dpass.summary())["endpoint_failing"] is False
+
+
+def _waiting(seconds=30.0, reason="held"):
+    return DecisionUnavailable("decision endpoint asked to wait: HTTP 503", seconds, reason)
+
+
+async def test_an_endpoint_asking_to_wait_is_waited_for_not_failed():
+    clock = Clock()
+    store = FakeStore([_page(i) for i in range(10)])
+    client = FakeClient({f"p{i}": _waiting() for i in range(10)})
+    dpass = _pass(store, client, backoff_base_s=120.0, clock=clock)
+    first = await dpass.run_once(32)
+    assert first.deferred == 1 and first.failed == 0 and first.decided == 0
+    assert len(client.asked) == 1  # the first "ask later" stops the batch
+    assert first.retry_after_s == 30.0 and first.wait_reason == "held"
+    assert first.message == "decision endpoint asked to wait"
+    # before the wait ends: nothing is sent, and the report says how long is left
+    clock.t += 10
+    early = await dpass.run_once(32)
+    assert early.backing_off and len(client.asked) == 1
+    assert early.retry_after_s == pytest.approx(20.0)
+    # after it: one probe page, and it is the SAME page (not put aside)
+    clock.t += 21
+    await dpass.run_once(32)
+    assert client.asked == ["p0", "p0"]
+    assert (await dpass.summary())["endpoint_failing"] is False
+
+
+async def test_waits_do_not_grow_the_failure_backoff():
+    clock = Clock()
+    store = FakeStore([_page(i) for i in range(10)])
+    client = FakeClient({f"p{i}": _waiting(30.0) for i in range(10)})
+    dpass = _pass(store, client, backoff_base_s=120.0, clock=clock)
+    for n in range(1, 6):
+        await dpass.run_once(32)
+        assert len(client.asked) == n  # one probe each time, 31 s apart: never doubled
+        clock.t += 31
+
+
+async def test_after_a_wait_an_answer_restores_full_passes():
+    clock = Clock()
+    store = FakeStore([_page(i) for i in range(10)])
+    client = FakeClient({f"p{i}": _waiting(15.0, "loading") for i in range(10)})
+    dpass = _pass(store, client, clock=clock)
+    await dpass.run_once(32)
+    client.by_page = {f"p{i}": {"embed": 0.9, "graph": 0.9} for i in range(10)}
+    clock.t += 16
+    probe = await dpass.run_once(32)
+    assert probe.decided == 1  # one probe page while it was waiting
+    full = await dpass.run_once(32)
+    assert full.decided == 9 and full.deferred == 0
+
+
+async def test_a_wait_told_after_failures_is_honoured_when_it_ends():
+    clock = Clock()
+    store = FakeStore([_page(i) for i in range(10)])
+    client = FakeClient({})  # down: plain failures
+    dpass = _pass(store, client, backoff_base_s=120.0, clock=clock)
+    await dpass.run_once(32)  # failure backoff: 120 s
+    n = len(client.asked)
+    clock.t += 121
+    client.by_page = {f"p{i}": _waiting(5.0) for i in range(10)}
+    await dpass.run_once(32)  # a probe that is told to wait 5 s
+    assert len(client.asked) == n + 1
+    clock.t += 6
+    await dpass.run_once(32)  # the 5 s wait has passed: probe again
+    assert len(client.asked) == n + 2
+
+
+async def test_the_worker_comes_back_when_the_endpoint_said():
+    calls: list[float] = []
+
+    class Pass:
+        configured = True
+        audience_scope = "generic"
+        audience_reason = "not declared local"
+        endpoint_url = "http://127.0.0.1:9/v1/systemone"
+
+        async def run_once(self, limit):
+            calls.append(asyncio.get_running_loop().time())
+            return PassReport(configured=True, deferred=1, retry_after_s=1.0, wait_reason="loading")
+
+        async def aclose(self):
+            pass
+
+    worker = DispositionWorker(Pass(), interval_s=60.0, batch=5)  # type: ignore[arg-type]
+    assert await worker.start() is True
+    for _ in range(150):
+        if len(calls) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    await worker.stop()
+    assert len(calls) >= 2 and calls[1] - calls[0] < 5.0  # about 1 s, not the 60 s interval
 
 
 async def test_an_invalid_active_spec_stops_the_pass_and_is_reported():

@@ -12,6 +12,10 @@ the feature is inert (:meth:`DecisionClient.from_env` returns None).
 ``TRELLION_DECISION_MODEL``        Model name sent in the request (omitted
                                    when unset).
 ``TRELLION_DECISION_API_KEY``      Optional bearer token. Never logged.
+``TRELLION_DECISION_API_KEY_FILE`` A file holding the bearer token (it wins
+                                   over ``TRELLION_DECISION_API_KEY``). An
+                                   unreadable or empty file leaves the feature
+                                   off, with a warning.
 ``TRELLION_DECISION_TIMEOUT_S``    Per-request timeout, 1-120 (default 20).
 ``TRELLION_DECISION_MAX_CHARS``    Page text sent, truncated to this many
                                    characters, 200-50000 (default 4000).
@@ -25,14 +29,19 @@ the feature is inert (:meth:`DecisionClient.from_env` returns None).
 The page's title, source name, headers and text are sent to the configured
 endpoint, so it must be a service you run yourself.
 A request is tried twice at most (one retry, on a timeout, a connection
-error, a 429 or a 5xx). The URL's query string, the key and the page text are
-never written to the log.
+error, a 429 or a 5xx). A 429 or 503 that carries ``Retry-After`` (in seconds)
+is the endpoint asking to wait, for example while it loads its model or while
+another tenant holds its GPU: it is not retried at once, and
+:class:`DecisionUnavailable` carries the wait and the endpoint's short reason
+word. The URL's query string, the key and the page text are never written to
+the log.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
@@ -47,6 +56,7 @@ log = structlog.get_logger(__name__)
 URL_ENV = "TRELLION_DECISION_URL"
 MODEL_ENV = "TRELLION_DECISION_MODEL"
 KEY_ENV = "TRELLION_DECISION_API_KEY"
+KEY_FILE_ENV = "TRELLION_DECISION_API_KEY_FILE"
 TIMEOUT_ENV = "TRELLION_DECISION_TIMEOUT_S"
 MAX_CHARS_ENV = "TRELLION_DECISION_MAX_CHARS"
 LOCAL_ENV = "TRELLION_DECISION_ENDPOINT_LOCAL"
@@ -55,10 +65,52 @@ DEFAULT_PATH = "/v1/systemone"
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_MAX_CHARS = 4000
 _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+#: Statuses whose ``Retry-After`` is honoured as "ask again later".
+_WAIT_STATUS = frozenset({429, 503})
+#: Bounds on an honoured ``Retry-After``, in seconds.
+WAIT_MIN_S = 1.0
+WAIT_MAX_S = 3600.0
+#: A reason word from the endpoint's body is kept only in this shape (it is
+#: the endpoint's own status word, such as ``loading`` or ``held``, never text).
+_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 
 class DecisionError(RuntimeError):
     """The endpoint could not give an answer. The message carries no secret."""
+
+
+class DecisionUnavailable(DecisionError):
+    """The endpoint asked to be asked again later (``Retry-After``).
+
+    ``retry_after_s`` is bounded to 1 to 3600 seconds; ``reason`` is the
+    endpoint's own short status word, or ``""``.
+    """
+
+    def __init__(self, message: str, retry_after_s: float, reason: str = "") -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+        self.reason = reason
+
+
+def retry_after_seconds(raw: Optional[str]) -> Optional[float]:
+    """A ``Retry-After`` value in whole seconds, bounded, or None.
+
+    Only the delta-seconds form is read; an HTTP date, a negative or a
+    non-numeric value is None (the response is then an ordinary error).
+    """
+    value = (raw or "").strip()
+    if not re.fullmatch(r"[0-9]{1,9}", value):
+        return None
+    return min(max(float(int(value)), WAIT_MIN_S), WAIT_MAX_S)
+
+
+def _reason_word(resp: httpx.Response) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    word = body.get("error") if isinstance(body, dict) else None
+    return word if isinstance(word, str) and _REASON_RE.match(word) else ""
 
 
 def _env_number(name: str, default: float, lo: float, hi: float) -> float:
@@ -187,10 +239,26 @@ class DecisionClient:
         url = (os.environ.get(URL_ENV) or "").strip()
         if not url:
             return None
+        api_key = (os.environ.get(KEY_ENV) or "").strip() or None
+        key_file = (os.environ.get(KEY_FILE_ENV) or "").strip()
+        if key_file:
+            try:
+                with open(key_file, encoding="utf-8") as fh:
+                    api_key = fh.read().strip() or None
+            except (OSError, UnicodeDecodeError) as exc:
+                api_key = None
+                problem = type(exc).__name__
+            else:
+                problem = "" if api_key else "empty"
+            if problem:
+                # Off rather than unauthenticated: a request without the key
+                # would only be refused. The file's contents are never logged.
+                log.warning("decision_client.key_file_unusable", env=KEY_FILE_ENV, problem=problem)
+                return None
         return cls(
             url,
             model=(os.environ.get(MODEL_ENV) or "").strip() or None,
-            api_key=(os.environ.get(KEY_ENV) or "").strip() or None,
+            api_key=api_key,
             timeout_s=_env_number(TIMEOUT_ENV, DEFAULT_TIMEOUT_S, 1.0, 120.0),
             max_chars=int(_env_number(MAX_CHARS_ENV, DEFAULT_MAX_CHARS, 200, 50000)),
             declared_local=_truthy(os.environ.get(LOCAL_ENV)),
@@ -240,6 +308,17 @@ class DecisionClient:
                         raise DecisionError("endpoint returned a response with no answers object")
                     return parsed
                 last = f"HTTP {resp.status_code}"
+                wait = (
+                    retry_after_seconds(resp.headers.get("Retry-After"))
+                    if resp.status_code in _WAIT_STATUS else None
+                )
+                if wait is not None:
+                    # The endpoint said when to come back: asking again now
+                    # would only be refused again.
+                    reason = _reason_word(resp)
+                    log.debug("decision_client.asked_to_wait", host=host, status=resp.status_code,
+                              retry_after_s=wait, reason=reason)
+                    raise DecisionUnavailable(f"decision endpoint asked to wait: {last}", wait, reason)
                 if resp.status_code not in _RETRY_STATUS:
                     break
             log.debug("decision_client.attempt_failed", host=host, attempt=attempt, reason=last)
