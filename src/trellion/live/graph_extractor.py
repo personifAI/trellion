@@ -11,9 +11,9 @@ PageIndexStore.upsert_entity() and insert_mention().
 from __future__ import annotations
 
 import asyncio
-# The fast shim is the module-wide `json` (orjson-backed, no incremental
-# decoder). Salvage needs `raw_decode`, which only the stdlib has, so it is
-# imported alongside rather than in place of it.
+# `json_fast` is the module-wide `json` and parses whole documents only.
+# Salvage needs the stdlib's `raw_decode`, so `json` itself is imported
+# alongside it.
 import json as _stdjson
 from .. import json_fast as json
 import re
